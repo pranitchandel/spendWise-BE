@@ -5,6 +5,7 @@ import { addPaise, percentage, subtractPaise, toPaise, toRupees } from '../../sh
 import { buildPaginationMeta, normalizePagination } from '../../shared/utils/pagination.js';
 import { CategoryModel } from '../categories/category.model.js';
 import { TransactionModel } from '../transactions/transaction.model.js';
+import { getArchivedAggregates } from '../transaction-archive/archive.service.js';
 import { MonthlyBudgetModel } from './budget.model.js';
 
 function utilizationStatus(pct: number) {
@@ -35,13 +36,14 @@ export async function listBudgets(userId: string, query: { year?: number; page?:
 export async function getMonthlySpendingByCategory(userId: string, year: number, month: number) {
   const from = startOfMonthIST(year, month);
   const to = endOfMonthIST(year, month);
-  const [transactions, categories] = await Promise.all([
+  const [transactions, archived, categories] = await Promise.all([
     TransactionModel.find({
       userId,
       isDeleted: false,
       transactionDate: { $gte: from, $lte: to },
       type: { $in: ['EXPENSE', 'REFUND'] },
     }).select('type amountPaise categoryId'),
+    getArchivedAggregates(userId, { month: `${year}-${String(month).padStart(2, '0')}`, type: 'EXPENSE' }),
     CategoryModel.find({ userId }).select('_id name icon color isArchived').lean(),
   ]);
 
@@ -56,6 +58,13 @@ export async function getMonthlySpendingByCategory(userId: string, year: number,
     } else {
       current.spentPaise = subtractPaise(current.spentPaise, transaction.amountPaise);
     }
+    spending.set(categoryId, current);
+  }
+  for (const transaction of archived) {
+    const categoryId = transaction.categoryId.toString();
+    const current = spending.get(categoryId) ?? { spentPaise: 0, expenseCount: 0 };
+    current.spentPaise = addPaise(current.spentPaise, transaction.amountPaise);
+    current.expenseCount += transaction.transactionCount;
     spending.set(categoryId, current);
   }
 
@@ -217,12 +226,15 @@ async function enrichBudget(
       ? now.date()
       : daysInMonth;
 
-  const expenses = await TransactionModel.find({
+  const [expenses, archivedExpenses] = await Promise.all([TransactionModel.find({
     userId,
     isDeleted: false,
     transactionDate: { $gte: from, $lte: to },
     type: { $in: ['EXPENSE', 'REFUND'] },
-  }).select('type amountPaise categoryId');
+  }).select('type amountPaise categoryId'), getArchivedAggregates(userId, {
+    month: `${budget.year}-${String(budget.month).padStart(2, '0')}`,
+    type: 'EXPENSE',
+  })]);
 
   const spentByCategory = new Map<string, { spentPaise: number; count: number }>();
 
@@ -235,6 +247,13 @@ async function enrichBudget(
     } else if (tx.type === 'REFUND') {
       current.spentPaise = subtractPaise(current.spentPaise, tx.amountPaise);
     }
+    spentByCategory.set(catId, current);
+  }
+  for (const tx of archivedExpenses) {
+    const catId = tx.categoryId.toString();
+    const current = spentByCategory.get(catId) ?? { spentPaise: 0, count: 0 };
+    current.spentPaise = addPaise(current.spentPaise, tx.amountPaise);
+    current.count += tx.transactionCount;
     spentByCategory.set(catId, current);
   }
 

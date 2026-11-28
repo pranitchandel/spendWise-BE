@@ -6,6 +6,8 @@ import { buildPaginationMeta, normalizePagination } from '../../shared/utils/pag
 import { serializeDoc } from '../../shared/utils/serializers.js';
 import { computeBalanceFromMovements } from '../transactions/ledger.js';
 import { TransactionModel } from '../transactions/transaction.model.js';
+import { getArchivedAggregates, hasArchivedTransactions, listArchivedTransactionDtos } from '../transaction-archive/archive.service.js';
+import { toTransactionDto } from '../transactions/transaction.mapper.js';
 import { AccountModel } from './account.model.js';
 import type { CreateAccountInput } from './account.types.js';
 
@@ -138,15 +140,24 @@ export const accountService = {
       .select('type amountPaise accountId toAccountId savingsMovementDirection')
       .lean();
 
+    const archivedMovements = await getArchivedAggregates(userId.toString(), { accountId });
     return computeBalanceFromMovements(
       account.openingBalancePaise,
-      movements.map((m) => ({
+      [
+        ...movements.map((m) => ({
         transactionType: m.type,
         amountPaise: m.amountPaise,
         accountId: String(m.accountId),
         toAccountId: m.toAccountId ? String(m.toAccountId) : null,
         savingsMovementDirection: m.savingsMovementDirection,
-      })),
+        })),
+        ...archivedMovements.map((movement) => ({
+          transactionType: movement.type,
+          amountPaise: movement.amountPaise,
+          accountId: movement.accountId.toString(),
+          toAccountId: null,
+        })),
+      ],
       accountId,
     );
   },
@@ -180,6 +191,20 @@ export const accountService = {
           .endOf('day')
           .toDate();
       }
+    }
+
+    if (await hasArchivedTransactions(userId, { from: query.from, to: query.to, accountId })) {
+      const [activeRows, archivedRows] = await Promise.all([
+        TransactionModel.find(filter).sort({ transactionDate: -1 }).lean(),
+        listArchivedTransactionDtos(userId, { from: query.from, to: query.to, accountId }),
+      ]);
+      const allRows = [...activeRows.map(toTransactionDto), ...archivedRows]
+        .sort((left, right) => right.transactionDate.localeCompare(left.transactionDate) || right.id.localeCompare(left.id));
+      const total = allRows.length;
+      return {
+        items: allRows.slice(skip, skip + limit),
+        meta: buildPaginationMeta(total, page, limit),
+      };
     }
 
     const [total, rows] = await Promise.all([

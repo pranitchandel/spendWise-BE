@@ -13,6 +13,10 @@ const envSchema = z.object({
   JWT_ACCESS_EXPIRES_IN: z.string().default('15m'),
   JWT_REFRESH_EXPIRES_IN: z.string().default('7d'),
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
+  GOOGLE_OAUTH_CLIENT_ID: z.string().default(''),
+  GOOGLE_OAUTH_CLIENT_SECRET: z.string().default(''),
+  GOOGLE_OAUTH_REDIRECT_URI: z.string().default(''),
+  ARCHIVE_TOKEN_ENCRYPTION_KEY: z.string().default(''),
   COOKIE_SECURE: z
     .string()
     .optional()
@@ -44,6 +48,10 @@ export const env = parsed.success
       JWT_ACCESS_EXPIRES_IN: '15m',
       JWT_REFRESH_EXPIRES_IN: '7d',
       CORS_ORIGIN: 'http://localhost:5173',
+      GOOGLE_OAUTH_CLIENT_ID: '',
+      GOOGLE_OAUTH_CLIENT_SECRET: '',
+      GOOGLE_OAUTH_REDIRECT_URI: '',
+      ARCHIVE_TOKEN_ENCRYPTION_KEY: '',
       COOKIE_SECURE: false,
       RATE_LIMIT_WINDOW_MS: 900_000,
       RATE_LIMIT_MAX: 1000,

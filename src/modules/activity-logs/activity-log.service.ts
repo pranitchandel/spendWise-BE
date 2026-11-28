@@ -10,6 +10,7 @@ import {
 } from './activity-log.model.js';
 import { captureRelatedState } from './activity-log.context.js';
 import type { ListActivityLogsQuery } from './activity-log.types.js';
+import { listArchivedActivityLogDtos } from '../transaction-archive/archive.service.js';
 
 export type TransactionSnapshot = {
   id: string;
@@ -134,6 +135,39 @@ export async function listActivityLogs(userId: string, query: ListActivityLogsQu
   }
 
   const skip = (query.page - 1) * query.limit;
+  const archivedItems = await listArchivedActivityLogDtos(userId, query);
+  if (archivedItems.length) {
+    const activeLogs = await ActivityLogModel.find(filter).sort({ occurredAt: -1, _id: -1 }).lean();
+    const allItems = [
+      ...activeLogs.map((log) => ({
+        id: log._id.toString(),
+        transactionId: log.transactionId.toString(),
+        action: log.action as ActivityAction,
+        transactionType: log.transactionType,
+        source: log.source,
+        amount: toRupees(log.amountPaise),
+        effects: log.effects.map((effect) => ({
+          accountId: effect.accountId.toString(),
+          delta: toRupees(effect.deltaPaise),
+        })),
+        changes: log.changes.map((change) => ({ field: change.field, from: change.from, to: change.to })),
+        snapshot: log.snapshot,
+        context: log.context ?? null,
+        occurredAt: log.occurredAt.toISOString(),
+      })),
+      ...archivedItems,
+    ].sort((left, right) => right.occurredAt.localeCompare(left.occurredAt) || right.id.localeCompare(left.id));
+    return {
+      items: allItems.slice(skip, skip + query.limit),
+      pagination: {
+        page: query.page,
+        limit: query.limit,
+        total: allItems.length,
+        totalPages: Math.ceil(allItems.length / query.limit),
+      },
+    };
+  }
+
   const [items, total] = await Promise.all([
     ActivityLogModel.find(filter).sort({ occurredAt: -1, _id: -1 }).skip(skip).limit(query.limit).lean(),
     ActivityLogModel.countDocuments(filter),

@@ -21,6 +21,14 @@ import { PlannedIncomeModel } from '../planned-incomes/planned-income.model.js';
 import { TransactionModel, type TransactionDocument } from './transaction.model.js';
 import { toTransactionDto } from './transaction.mapper.js';
 import { recordTransactionActivity } from '../activity-logs/activity-log.service.js';
+import {
+  getArchivedAggregates,
+  getArchivedTransactionById,
+  getTransactionArchivePreview,
+  hasArchivedTransactions,
+  listArchivedTransactionDtos,
+} from '../transaction-archive/archive.service.js';
+import { TransactionArchiveBatchModel } from '../transaction-archive/archive.model.js';
 import type {
   CreateTransactionInput,
   ListTransactionsQuery,
@@ -184,7 +192,9 @@ export async function createTransaction(
     const existing = await TransactionModel.findOne({ userId, idempotencyKey: key }).session(
       transactionSession ?? null,
     );
-    if (existing) {
+    const archived = await TransactionArchiveBatchModel.exists({ userId, status: 'COMMITTED', idempotencyKeys: key })
+      .session(transactionSession ?? null);
+    if (existing || archived) {
       throw new IdempotencyConflictError('Duplicate financial request');
     }
   }
@@ -554,6 +564,41 @@ export async function listTransactions(userId: string, query: ListTransactionsQu
     [query.sortBy]: query.sortOrder === 'asc' ? 1 : -1,
   };
 
+  const archiveType = query.type === 'INCOME' || query.type === 'EXPENSE' ? query.type : undefined;
+  const includeArchive = await hasArchivedTransactions(userId, {
+    from: query.from,
+    to: query.to,
+    accountId: query.accountId,
+    categoryId: query.categoryId,
+    type: archiveType,
+  });
+
+  if (includeArchive) {
+    const activeTransactions = await TransactionModel.find(filter).sort(sort);
+    const [activeItems, archivedItems] = await Promise.all([
+      serializeTransactionsWithCampaignStatus(userId, activeTransactions),
+      listArchivedTransactionDtos(userId, query),
+    ]);
+    const allItems = [...activeItems, ...archivedItems].sort((left, right) => {
+      const direction = query.sortOrder === 'asc' ? 1 : -1;
+      const leftValue = query.sortBy === 'transactionDate'
+        ? left.transactionDate
+        : query.sortBy === 'createdAt' ? left.createdAt ?? left.transactionDate : left.amountPaise;
+      const rightValue = query.sortBy === 'transactionDate'
+        ? right.transactionDate
+        : query.sortBy === 'createdAt' ? right.createdAt ?? right.transactionDate : right.amountPaise;
+      if (leftValue < rightValue) return -direction;
+      if (leftValue > rightValue) return direction;
+      return left.id.localeCompare(right.id) * direction;
+    });
+    const skip = (query.page - 1) * query.limit;
+    const total = allItems.length;
+    return {
+      items: allItems.slice(skip, skip + query.limit),
+      pagination: { page: query.page, limit: query.limit, total, totalPages: Math.ceil(total / query.limit) },
+    };
+  }
+
   const [items, total] = await Promise.all([
     TransactionModel.find(filter).sort(sort).skip(skip).limit(query.limit),
     TransactionModel.countDocuments(filter),
@@ -570,9 +615,15 @@ export async function listTransactions(userId: string, query: ListTransactionsQu
   };
 }
 
+export { getTransactionArchivePreview };
+
 export async function getTransaction(userId: string, id: string) {
   const tx = await TransactionModel.findOne({ _id: id, userId, isDeleted: false });
-  if (!tx) throw new NotFoundError('Transaction');
+  if (!tx) {
+    const archived = await getArchivedTransactionById(userId, id);
+    if (archived) return archived;
+    throw new NotFoundError('Transaction');
+  }
   return (await serializeTransactionsWithCampaignStatus(userId, [tx]))[0];
 }
 
@@ -585,7 +636,10 @@ export async function updateTransaction(
   session.startTransaction();
   try {
     const tx = await TransactionModel.findOne({ _id: id, userId, isDeleted: false }).session(session);
-    if (!tx) throw new NotFoundError('Transaction');
+    if (!tx) {
+      if (await getArchivedTransactionById(userId, id)) throw new ConflictError('Archived transactions are read-only.');
+      throw new NotFoundError('Transaction');
+    }
     const before = toTransactionDto(tx);
     await assertCampaignAllowsTransactionChange(userId, tx, session);
     await assertSavingsAllowsTransactionChange(userId, tx, session);
@@ -779,7 +833,10 @@ export async function deleteTransaction(userId: string, id: string) {
     const tx = await TransactionModel.findOne({ _id: id, userId, isDeleted: false }).session(
       session,
     );
-    if (!tx) throw new NotFoundError('Transaction');
+    if (!tx) {
+      if (await getArchivedTransactionById(userId, id)) throw new ConflictError('Archived transactions are read-only.');
+      throw new NotFoundError('Transaction');
+    }
     await assertCampaignAllowsTransactionChange(userId, tx, session);
     await assertSavingsAllowsTransactionChange(userId, tx, session);
 
@@ -904,9 +961,12 @@ export async function getDailySummary(userId: string, date: string) {
     isDeleted: false,
     transactionDate: { $gte: from, $lte: to },
   }).sort({ transactionDate: -1, createdAt: -1 });
-
-  const totals = summarize(txs);
-  return { date, transactions: txs.map(toTransactionDto), totals };
+  const archived = await hasArchivedTransactions(userId, { from: date, to: date })
+    ? await listArchivedTransactionDtos(userId, { from: date, to: date })
+    : [];
+  const transactions = [...txs.map(toTransactionDto), ...archived];
+  const totals = summarize(transactions);
+  return { date, transactions, totals };
 }
 
 export async function getMonthlySummary(userId: string, year: number, month: number) {
@@ -918,6 +978,17 @@ export async function getMonthlySummary(userId: string, year: number, month: num
     transactionDate: { $gte: from, $lte: to },
   });
   const totals = summarize(txs);
+  const monthKey = `${year}-${String(month).padStart(2, '0')}`;
+  const archived = await getArchivedAggregates(userId, { month: monthKey });
+  for (const aggregate of archived) {
+    if (aggregate.type === 'INCOME') {
+      totals.incomePaise = addPaise(totals.incomePaise, aggregate.amountPaise);
+      totals.netCashMovementPaise = addPaise(totals.netCashMovementPaise, aggregate.amountPaise);
+    } else {
+      totals.expensePaise = addPaise(totals.expensePaise, aggregate.amountPaise);
+      totals.netCashMovementPaise = subtractPaise(totals.netCashMovementPaise, aggregate.amountPaise);
+    }
+  }
   const savingsPaise = subtractPaise(totals.incomePaise, totals.expensePaise);
   return {
     year,
@@ -932,7 +1003,7 @@ export async function getMonthlySummary(userId: string, year: number, month: num
       savings: toRupees(savingsPaise),
       netCashMovement: toRupees(totals.netCashMovementPaise),
     },
-    transactionCount: txs.length,
+    transactionCount: txs.length + archived.reduce((count, item) => count + item.transactionCount, 0),
   };
 }
 

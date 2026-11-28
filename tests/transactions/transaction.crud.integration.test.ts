@@ -1,6 +1,8 @@
 import mongoose, { Types } from 'mongoose';
+import { createCipheriv, randomBytes } from 'node:crypto';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { env } from '../../src/config/env.js';
 import { AccountModel } from '../../src/modules/accounts/account.model.js';
 import { accountService } from '../../src/modules/accounts/account.service.js';
 import { BorrowingRecordModel } from '../../src/modules/borrowing/borrowing.model.js';
@@ -8,7 +10,27 @@ import { CategoryModel } from '../../src/modules/categories/category.model.js';
 import { LendingRecordModel } from '../../src/modules/lending/lending.model.js';
 import { RepaymentModel } from '../../src/modules/repayments/repayment.model.js';
 import { TransactionModel } from '../../src/modules/transactions/transaction.model.js';
-import { createTransaction, deleteTransaction, updateTransaction } from '../../src/modules/transactions/transaction.service.js';
+import { ActivityLogModel } from '../../src/modules/activity-logs/activity-log.model.js';
+import {
+  GoogleArchiveConnectionModel,
+  TransactionArchiveAggregateModel,
+  TransactionArchiveBatchModel,
+} from '../../src/modules/transaction-archive/archive.model.js';
+import {
+  archiveEligibleTransactions,
+  getArchivedTransactionById,
+  listArchivedActivityLogDtos,
+} from '../../src/modules/transaction-archive/archive.service.js';
+import { getMonthlySpendingByCategory } from '../../src/modules/budgets/budget.service.js';
+import { listActivityLogs } from '../../src/modules/activity-logs/activity-log.service.js';
+import {
+  createTransaction,
+  deleteTransaction,
+  getMonthlySummary,
+  getTransactionArchivePreview,
+  listTransactions,
+  updateTransaction,
+} from '../../src/modules/transactions/transaction.service.js';
 
 let replicaSet: MongoMemoryReplSet;
 let userId: Types.ObjectId;
@@ -24,10 +46,14 @@ beforeAll(async () => {
   await mongoose.connect(replicaSet.getUri());
   await Promise.all([
     AccountModel.init(),
+    ActivityLogModel.init(),
     BorrowingRecordModel.init(),
     CategoryModel.init(),
     LendingRecordModel.init(),
     RepaymentModel.init(),
+    GoogleArchiveConnectionModel.init(),
+    TransactionArchiveAggregateModel.init(),
+    TransactionArchiveBatchModel.init(),
     TransactionModel.init(),
   ]);
 }, 60_000);
@@ -40,10 +66,14 @@ afterAll(async () => {
 beforeEach(async () => {
   await Promise.all([
     AccountModel.deleteMany({}),
+    ActivityLogModel.deleteMany({}),
     BorrowingRecordModel.deleteMany({}),
     CategoryModel.deleteMany({}),
     LendingRecordModel.deleteMany({}),
     RepaymentModel.deleteMany({}),
+    GoogleArchiveConnectionModel.deleteMany({}),
+    TransactionArchiveAggregateModel.deleteMany({}),
+    TransactionArchiveBatchModel.deleteMany({}),
     TransactionModel.deleteMany({}),
   ]);
   userId = new Types.ObjectId();
@@ -76,6 +106,229 @@ beforeEach(async () => {
 });
 
 describe('transaction CRUD consistency', () => {
+  it('retains eligible transactions when Google Drive is not connected', async () => {
+    const transaction = await TransactionModel.create({
+      userId,
+      amountPaise: 5_000,
+      transactionDate: new Date('2000-01-15T12:00:00.000Z'),
+      type: 'EXPENSE',
+      categoryId: expenseCategoryId,
+      paymentMode: 'CASH',
+      accountId,
+    });
+    await expect(archiveEligibleTransactions(userId.toString())).rejects.toThrow('Connect Google Drive');
+
+    expect(await TransactionModel.findById(transaction._id)).not.toBeNull();
+    expect(await TransactionArchiveBatchModel.findOne({ userId })).toMatchObject({ status: 'FAILED' });
+  });
+
+  it('archives only after Sheet read-back verification and preserves balance and detail', async () => {
+    const transaction = await TransactionModel.create({
+      userId,
+      amountPaise: 5_000,
+      transactionDate: new Date('2000-01-15T12:00:00.000Z'),
+      type: 'EXPENSE',
+      categoryId: expenseCategoryId,
+      paymentMode: 'CASH',
+      accountId,
+      idempotencyKey: 'archived-idempotency-key',
+    });
+    await ActivityLogModel.create({
+      userId,
+      transactionId: transaction._id,
+      action: 'CREATED',
+      transactionType: 'EXPENSE',
+      source: 'MANUAL',
+      amountPaise: 5_000,
+      effects: [{ accountId: new Types.ObjectId(accountId), deltaPaise: -5_000 }],
+      changes: [],
+      snapshot: { id: transaction._id.toString(), type: 'EXPENSE', amountPaise: 5_000 },
+      context: null,
+      occurredAt: new Date('2000-01-15T12:00:00.000Z'),
+    });
+    const key = randomBytes(32);
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const encryptedToken = Buffer.concat([cipher.update('refresh-token', 'utf8'), cipher.final()]);
+    const originalEncryptionKey = env.ARCHIVE_TOKEN_ENCRYPTION_KEY;
+    env.ARCHIVE_TOKEN_ENCRYPTION_KEY = key.toString('base64');
+    let rows: string[][] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('oauth2.googleapis.com/token')) {
+        return new Response(JSON.stringify({ access_token: 'access-token' }), { status: 200 });
+      }
+      if (url.includes(':append')) {
+        rows = [...rows, ...((JSON.parse(String(init?.body)) as { values: string[][] }).values)];
+        return new Response('{}', { status: 200 });
+      }
+      if (url.includes('/values/')) {
+        return new Response(JSON.stringify({
+          values: [['Archive batch ID', 'Record type', 'Record ID', 'Payload SHA-256', 'JSON payload'], ...rows],
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }));
+
+    try {
+      await GoogleArchiveConnectionModel.create({
+        userId,
+        encryptedRefreshToken: encryptedToken.toString('base64'),
+        encryptionIv: iv.toString('base64'),
+        encryptionTag: cipher.getAuthTag().toString('base64'),
+        spreadsheetId: 'test-sheet',
+      });
+
+      const result = await archiveEligibleTransactions(userId.toString());
+
+      expect(result.archived).toBe(1);
+      expect(await TransactionModel.findById(transaction._id)).toBeNull();
+      expect(await ActivityLogModel.countDocuments({ transactionId: transaction._id })).toBe(0);
+      expect(await TransactionArchiveBatchModel.findOne({ batchId: result.batchId })).toMatchObject({ status: 'COMMITTED', transactionCount: 1, activityLogCount: 1, recordCount: 2 });
+      expect(await accountService.getBalancePaise(userId.toString(), accountId)).toBe(95_000);
+      expect((await getMonthlySummary(userId.toString(), 2000, 1)).totals.expense).toBe(50);
+      expect((await getMonthlySpendingByCategory(userId.toString(), 2000, 1))[0]).toMatchObject({
+        categoryId: expenseCategoryId,
+        actualSpent: 50,
+        transactionCount: 1,
+      });
+      expect((await listTransactions(userId.toString(), {
+        page: 1,
+        limit: 20,
+        type: 'EXPENSE',
+        from: '2000-01-01',
+        to: '2000-01-31',
+        sortBy: 'transactionDate',
+        sortOrder: 'desc',
+      })).items).toMatchObject([{ id: transaction._id.toString(), isArchived: true, amount: 50 }]);
+      expect((await accountService.listTransactions(userId.toString(), accountId, {
+        page: 1,
+        limit: 20,
+        from: '2000-01-01',
+        to: '2000-01-31',
+      })).items).toMatchObject([{ id: transaction._id.toString(), isArchived: true }]);
+      expect(await getArchivedTransactionById(userId.toString(), transaction._id.toString())).toMatchObject({
+        id: transaction._id.toString(),
+        amount: 50,
+        isArchived: true,
+      });
+      expect(await listArchivedActivityLogDtos(userId.toString(), { transactionId: transaction._id.toString() })).toMatchObject([
+        { transactionId: transaction._id.toString(), action: 'CREATED', amount: 50 },
+      ]);
+      expect((await listActivityLogs(userId.toString(), {
+        page: 1,
+        limit: 20,
+        transactionId: transaction._id.toString(),
+      })).items).toMatchObject([{ transactionId: transaction._id.toString(), action: 'CREATED' }]);
+      await expect(updateTransaction(userId.toString(), transaction._id.toString(), { note: 'change' }))
+        .rejects.toThrow('Archived transactions are read-only');
+      await expect(deleteTransaction(userId.toString(), transaction._id.toString()))
+        .rejects.toThrow('Archived transactions are read-only');
+      await expect(createTransaction(userId.toString(), {
+        amount: 50,
+        transactionDate: '2026-11-14',
+        type: 'EXPENSE',
+        categoryId: expenseCategoryId,
+        paymentMode: 'CASH',
+        accountId,
+        idempotencyKey: 'archived-idempotency-key',
+      })).rejects.toThrow('Duplicate financial request');
+      rows[0][4] = 'tampered payload';
+      await expect(getArchivedTransactionById(userId.toString(), transaction._id.toString()))
+        .rejects.toThrow('integrity verification');
+    } finally {
+      vi.unstubAllGlobals();
+      env.ARCHIVE_TOKEN_ENCRYPTION_KEY = originalEncryptionKey;
+    }
+  });
+
+  it('previews only old isolated income and expenses with month, account, and category totals', async () => {
+    const transactions = await TransactionModel.create([
+      {
+        userId,
+        amountPaise: 5_000,
+        transactionDate: new Date('2000-01-15T12:00:00.000Z'),
+        type: 'EXPENSE',
+        categoryId: expenseCategoryId,
+        paymentMode: 'CASH',
+        accountId,
+      },
+      {
+        userId,
+        amountPaise: 2_500,
+        transactionDate: new Date('2000-01-20T12:00:00.000Z'),
+        type: 'INCOME',
+        categoryId: expenseCategoryId,
+        paymentMode: 'CASH',
+        accountId,
+      },
+      {
+        userId,
+        amountPaise: 9_000,
+        transactionDate: new Date('2000-01-21T12:00:00.000Z'),
+        type: 'EXPENSE',
+        categoryId: expenseCategoryId,
+        paymentMode: 'CASH',
+        accountId,
+        plannedExpenseId: new Types.ObjectId(),
+      },
+      {
+        userId,
+        amountPaise: 8_000,
+        refundedPaise: 1_000,
+        transactionDate: new Date('2000-01-22T12:00:00.000Z'),
+        type: 'EXPENSE',
+        categoryId: expenseCategoryId,
+        paymentMode: 'CASH',
+        accountId,
+      },
+      {
+        userId,
+        amountPaise: 7_000,
+        transactionDate: new Date(),
+        type: 'EXPENSE',
+        categoryId: expenseCategoryId,
+        paymentMode: 'CASH',
+        accountId,
+      },
+      {
+        userId,
+        amountPaise: 6_000,
+        transactionDate: new Date('2000-01-23T12:00:00.000Z'),
+        type: 'TRANSFER',
+        categoryId: transferCategoryId,
+        paymentMode: 'CASH',
+        accountId,
+        toAccountId: destinationAccountId,
+      },
+      {
+        userId,
+        amountPaise: 4_000,
+        transactionDate: new Date('2000-01-24T12:00:00.000Z'),
+        type: 'EXPENSE',
+        categoryId: expenseCategoryId,
+        paymentMode: 'CASH',
+        accountId,
+        idempotencyKey: 'recurring-preview-exclusion',
+      },
+    ]);
+
+    const preview = await getTransactionArchivePreview(userId.toString());
+
+    expect(preview.transactionCount).toBe(2);
+    expect(preview.totals).toEqual({
+      transactionCount: 2,
+      income: { transactionCount: 1, amount: 25 },
+      expense: { transactionCount: 1, amount: 50 },
+    });
+    expect(preview.items).toHaveLength(2);
+    expect(preview.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ month: '2000-01', type: 'INCOME', amount: 25, transactionCount: 1 }),
+      expect.objectContaining({ month: '2000-01', type: 'EXPENSE', amount: 50, transactionCount: 1 }),
+    ]));
+    expect(await TransactionModel.countDocuments({ userId })).toBe(7);
+  });
+
   it('updates ordinary expense transactions and updates a linked lending principal', async () => {
     const expense = await createTransaction(userId.toString(), {
       type: 'EXPENSE', amount: 10, transactionDate: '2026-11-03', categoryId: expenseCategoryId,

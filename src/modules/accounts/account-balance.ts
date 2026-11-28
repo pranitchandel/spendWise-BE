@@ -3,6 +3,7 @@ import { TransactionModel } from '../transactions/transaction.model.js';
 import { AccountModel } from './account.model.js';
 import { NotFoundError } from '../../shared/errors/AppError.js';
 import { addPaise, subtractPaise } from '../../shared/utils/money.js';
+import { getArchivedAggregates } from '../transaction-archive/archive.service.js';
 
 /**
  * Signed movement for an account from a transaction perspective.
@@ -55,6 +56,7 @@ export async function calculateAccountBalance(
     isDeleted: false,
     $or: [{ accountId }, { toAccountId: accountId }],
   }).select('type amountPaise accountId toAccountId isCreditCardBillPayment');
+  const archived = await getArchivedAggregates(String(userId), { accountId: String(accountId) });
 
   let balance = account.openingBalancePaise;
   for (const tx of txs) {
@@ -67,6 +69,9 @@ export async function calculateAccountBalance(
       tx.isCreditCardBillPayment,
     );
     balance = addPaise(balance, delta);
+  }
+  for (const movement of archived) {
+    balance = addPaise(balance, movement.type === 'INCOME' ? movement.amountPaise : -movement.amountPaise);
   }
   return balance;
 }

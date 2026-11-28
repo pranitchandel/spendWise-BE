@@ -8,6 +8,7 @@ import { PlannedIncomeModel } from '../planned-incomes/planned-income.model.js';
 import { SavingsGoalModel } from '../savings/savings.model.js';
 import { computeBalanceFromMovements } from '../transactions/ledger.js';
 import { TransactionModel } from '../transactions/transaction.model.js';
+import { TransactionArchiveAggregateModel } from '../transaction-archive/archive.model.js';
 import type { TransactionSnapshot } from './activity-log.service.js';
 
 type Effect = { accountId: string; deltaPaise: number };
@@ -23,15 +24,24 @@ async function accountBalancePaise(userId: string, accountId: string, session: m
     .select('type amountPaise accountId toAccountId savingsMovementDirection')
     .session(session)
     .lean();
+  const archived = await TransactionArchiveAggregateModel.find({ userId, accountId }).session(session).lean();
   const balancePaise = computeBalanceFromMovements(
     account.openingBalancePaise,
-    movements.map((m) => ({
+    [
+      ...movements.map((m) => ({
       transactionType: m.type,
       amountPaise: m.amountPaise,
       accountId: String(m.accountId),
       toAccountId: m.toAccountId ? String(m.toAccountId) : null,
       savingsMovementDirection: m.savingsMovementDirection,
-    })),
+      })),
+      ...archived.map((movement) => ({
+        transactionType: movement.type,
+        amountPaise: movement.amountPaise,
+        accountId: movement.accountId.toString(),
+        toAccountId: null,
+      })),
+    ],
     accountId,
   );
   return { name: account.name, balancePaise };

@@ -79,3 +79,12 @@ export async function monthly(req: Request, res: Response, next: NextFunction) {
     return next(err);
   }
 }
+
+export async function archivePreview(req: Request, res: Response, next: NextFunction) {
+  try {
+    const data = await service.getTransactionArchivePreview(req.user!.userId);
+    return sendSuccess(res, data);
+  } catch (err) {
+    return next(err);
+  }
+}

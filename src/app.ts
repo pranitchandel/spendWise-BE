@@ -19,6 +19,7 @@ import { plannedIncomeRouter } from './modules/planned-incomes/planned-income.ro
 import { recurringRouter } from './modules/recurring/recurring.routes.js';
 import { savingsRouter } from './modules/savings/savings.routes.js';
 import { transactionRouter } from './modules/transactions/transaction.routes.js';
+import { transactionArchiveRouter } from './modules/transaction-archive/archive.routes.js';
 import { userRoutes } from './modules/users/user.routes.js';
 import { NotFoundError } from './shared/errors/AppError.js';
 import { logger } from './shared/utils/logger.js';
@@ -66,6 +67,7 @@ export function createApp() {
   app.use('/api/v1/accounts', accountRoutes);
   app.use('/api/v1/categories', categoryRoutes);
   app.use('/api/v1/transactions', transactionRouter);
+  app.use('/api/v1/transaction-archive', transactionArchiveRouter);
   app.use('/api/v1/activity-logs', activityLogRouter);
   app.use('/api/v1/budgets', budgetRouter);
   app.use('/api/v1/lending', lendingRouter);

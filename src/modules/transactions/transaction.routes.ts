@@ -27,6 +27,7 @@ transactionRouter.get(
   ),
   controller.monthly,
 );
+transactionRouter.get('/archive-preview', controller.archivePreview);
 transactionRouter.get('/:id', controller.getById);
 transactionRouter.put('/:id', validate(updateTransactionSchema), controller.update);
 transactionRouter.delete('/:id', controller.remove);
