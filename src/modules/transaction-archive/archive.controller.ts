@@ -35,6 +35,18 @@ export async function archiveNextBatch(req: Request, res: Response, next: NextFu
 export async function googleCallback(req: Request, res: Response) {
   const frontendOrigin = env.CORS_ORIGIN.split(',')[0].trim();
   const redirect = new URL('/settings', frontendOrigin);
+
+  console.log('[Google OAuth] Callback diagnostics:', {
+    method: req.method,
+    originalUrl: req.originalUrl.split('?')[0],
+    queryKeys: Object.keys(req.query),
+    hasCode: typeof req.query.code === 'string',
+    hasState: typeof req.query.state === 'string',
+    hasError: typeof req.query.error === 'string',
+    error: req.query.error ?? null,
+  });
+
+  
   if (typeof req.query.error === 'string') {
     redirect.searchParams.set('archiveConnected', '0');
     redirect.searchParams.set(
