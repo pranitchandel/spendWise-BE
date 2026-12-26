@@ -50,12 +50,14 @@ const transactionArchiveBatchSchema = new Schema(
   {
     userId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     batchId: { type: String, required: true },
+    month: { type: String, default: null },
     spreadsheetId: { type: String, required: true },
     status: { type: String, enum: ['BACKING_UP', 'VERIFIED', 'COMMITTED', 'FAILED'], required: true },
     checksum: { type: String, required: true },
     transactionCount: { type: Number, required: true },
     activityLogCount: { type: Number, required: true, default: 0 },
     recordCount: { type: Number, required: true },
+    transactionIds: { type: [String], default: [] },
     idempotencyKeys: { type: [String], default: [] },
     minDate: { type: Date, required: true },
     maxDate: { type: Date, required: true },
@@ -69,6 +71,8 @@ const transactionArchiveBatchSchema = new Schema(
 
 transactionArchiveBatchSchema.index({ userId: 1, batchId: 1 }, { unique: true });
 transactionArchiveBatchSchema.index({ userId: 1, status: 1, minDate: 1 });
+transactionArchiveBatchSchema.index({ userId: 1, status: 1, month: 1 });
+transactionArchiveBatchSchema.index({ userId: 1, transactionIds: 1, status: 1 });
 transactionArchiveBatchSchema.index({ userId: 1, idempotencyKeys: 1 }, { unique: true });
 
 export type TransactionArchiveBatchDocument = InferSchemaType<typeof transactionArchiveBatchSchema> & {
@@ -76,3 +80,14 @@ export type TransactionArchiveBatchDocument = InferSchemaType<typeof transaction
 };
 
 export const TransactionArchiveBatchModel = model('TransactionArchiveBatch', transactionArchiveBatchSchema);
+
+const transactionArchiveLockSchema = new Schema(
+  {
+    _id: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    ownerId: { type: String, required: true },
+    lockedUntil: { type: Date, required: true },
+  },
+  { timestamps: true, _id: false },
+);
+
+export const TransactionArchiveLockModel = model('TransactionArchiveLock', transactionArchiveLockSchema);

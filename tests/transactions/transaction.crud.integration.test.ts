@@ -15,6 +15,7 @@ import {
   GoogleArchiveConnectionModel,
   TransactionArchiveAggregateModel,
   TransactionArchiveBatchModel,
+  TransactionArchiveLockModel,
 } from '../../src/modules/transaction-archive/archive.model.js';
 import {
   archiveEligibleTransactions,
@@ -54,6 +55,7 @@ beforeAll(async () => {
     GoogleArchiveConnectionModel.init(),
     TransactionArchiveAggregateModel.init(),
     TransactionArchiveBatchModel.init(),
+    TransactionArchiveLockModel.init(),
     TransactionModel.init(),
   ]);
 }, 60_000);
@@ -74,6 +76,7 @@ beforeEach(async () => {
     GoogleArchiveConnectionModel.deleteMany({}),
     TransactionArchiveAggregateModel.deleteMany({}),
     TransactionArchiveBatchModel.deleteMany({}),
+    TransactionArchiveLockModel.deleteMany({}),
     TransactionModel.deleteMany({}),
   ]);
   userId = new Types.ObjectId();
@@ -152,19 +155,43 @@ describe('transaction CRUD consistency', () => {
     const encryptedToken = Buffer.concat([cipher.update('refresh-token', 'utf8'), cipher.final()]);
     const originalEncryptionKey = env.ARCHIVE_TOKEN_ENCRYPTION_KEY;
     env.ARCHIVE_TOKEN_ENCRYPTION_KEY = key.toString('base64');
-    let rows: string[][] = [];
+    const rowsBySheet = new Map<string, string[][]>();
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       if (url.includes('oauth2.googleapis.com/token')) {
         return new Response(JSON.stringify({ access_token: 'access-token' }), { status: 200 });
       }
-      if (url.includes(':append')) {
-        rows = [...rows, ...((JSON.parse(String(init?.body)) as { values: string[][] }).values)];
+      if (url.includes('?fields=sheets.properties.title')) {
+        return new Response(JSON.stringify({ sheets: [{ properties: { title: 'Transactions' } }] }), { status: 200 });
+      }
+      if (url.includes(':batchUpdate')) {
         return new Response('{}', { status: 200 });
       }
-      if (url.includes('/values/')) {
+      if (url.includes('/values/') && init?.method === 'PUT') {
+        return new Response('{}', { status: 200 });
+      }
+      if (url.includes(':append')) {
+        const range = decodeURIComponent(url.split('/values/')[1].split(':append')[0]);
+        const sheetName = range.split('!')[0].replaceAll("'", '');
+        const rows = rowsBySheet.get(sheetName) ?? [];
+        rowsBySheet.set(
+          sheetName,
+          [...rows, ...((JSON.parse(String(init?.body)) as { values: string[][] }).values)],
+        );
+        return new Response('{}', { status: 200 });
+      }
+      if (url.includes('/values:batchGet')) {
+        const ranges = new URL(url).searchParams.getAll('ranges');
         return new Response(JSON.stringify({
-          values: [['Archive batch ID', 'Record type', 'Record ID', 'Payload SHA-256', 'JSON payload'], ...rows],
+          valueRanges: ranges.map((range) => {
+            const sheetName = range.split('!')[0].replaceAll("'", '');
+            return {
+              values: [
+                ['Archive batch ID', 'Record type', 'Record ID', 'Payload SHA-256', 'JSON payload'],
+                ...(rowsBySheet.get(sheetName) ?? []),
+              ],
+            };
+          }),
         }), { status: 200 });
       }
       return new Response('{}', { status: 404 });
@@ -182,9 +209,17 @@ describe('transaction CRUD consistency', () => {
       const result = await archiveEligibleTransactions(userId.toString());
 
       expect(result.archived).toBe(1);
+      expect(rowsBySheet.has('2000-01')).toBe(true);
+      expect(rowsBySheet.has('Transactions')).toBe(false);
       expect(await TransactionModel.findById(transaction._id)).toBeNull();
       expect(await ActivityLogModel.countDocuments({ transactionId: transaction._id })).toBe(0);
-      expect(await TransactionArchiveBatchModel.findOne({ batchId: result.batchId })).toMatchObject({ status: 'COMMITTED', transactionCount: 1, activityLogCount: 1, recordCount: 2 });
+      expect(await TransactionArchiveBatchModel.findOne({ batchId: result.batchId })).toMatchObject({
+        status: 'COMMITTED',
+        month: '2000-01',
+        transactionCount: 1,
+        activityLogCount: 1,
+        recordCount: 2,
+      });
       expect(await accountService.getBalancePaise(userId.toString(), accountId)).toBe(95_000);
       expect((await getMonthlySummary(userId.toString(), 2000, 1)).totals.expense).toBe(50);
       expect((await getMonthlySpendingByCategory(userId.toString(), 2000, 1))[0]).toMatchObject({
@@ -233,6 +268,16 @@ describe('transaction CRUD consistency', () => {
         accountId,
         idempotencyKey: 'archived-idempotency-key',
       })).rejects.toThrow('Duplicate financial request');
+      const committedBatch = await TransactionArchiveBatchModel.findOne({ batchId: result.batchId });
+      const monthlyRows = rowsBySheet.get('2000-01')!;
+      rowsBySheet.set('Transactions', monthlyRows);
+      rowsBySheet.delete('2000-01');
+      committedBatch!.month = null;
+      await committedBatch!.save();
+      expect(await getArchivedTransactionById(userId.toString(), transaction._id.toString()))
+        .toMatchObject({ id: transaction._id.toString(), isArchived: true });
+
+      const rows = rowsBySheet.get('Transactions')!;
       rows[0][4] = 'tampered payload';
       await expect(getArchivedTransactionById(userId.toString(), transaction._id.toString()))
         .rejects.toThrow('integrity verification');

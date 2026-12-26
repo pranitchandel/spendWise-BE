@@ -3,6 +3,11 @@ import { z } from 'zod';
 
 loadEnv();
 
+const optionalPositiveNumber = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+  z.coerce.number().positive().optional(),
+);
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().default(4000),
@@ -17,6 +22,9 @@ const envSchema = z.object({
   GOOGLE_OAUTH_CLIENT_SECRET: z.string().default(''),
   GOOGLE_OAUTH_REDIRECT_URI: z.string().default(''),
   ARCHIVE_TOKEN_ENCRYPTION_KEY: z.string().default(''),
+  TRANSACTION_ARCHIVE_HOT_MONTHS: z.coerce.number().int().min(0).max(120).default(1),
+  MONGODB_STORAGE_LIMIT_MB: optionalPositiveNumber,
+  MONGODB_STORAGE_WARNING_PERCENT: z.coerce.number().int().min(1).max(100).default(80),
   COOKIE_SECURE: z
     .string()
     .optional()
@@ -52,6 +60,9 @@ export const env = parsed.success
       GOOGLE_OAUTH_CLIENT_SECRET: '',
       GOOGLE_OAUTH_REDIRECT_URI: '',
       ARCHIVE_TOKEN_ENCRYPTION_KEY: '',
+      TRANSACTION_ARCHIVE_HOT_MONTHS: 1,
+      MONGODB_STORAGE_LIMIT_MB: undefined,
+      MONGODB_STORAGE_WARNING_PERCENT: 80,
       COOKIE_SECURE: false,
       RATE_LIMIT_WINDOW_MS: 900_000,
       RATE_LIMIT_MAX: 1000,

@@ -3,6 +3,7 @@ import { connectDatabase, disconnectDatabase } from './config/database.js';
 import { env } from './config/env.js';
 import { createApp } from './app.js';
 import { logger } from './shared/utils/logger.js';
+import { startDailyTransactionArchiveScheduler } from './modules/transaction-archive/archive.scheduler.js';
 
 function safeErrorDetails(error: unknown) {
   if (!(error instanceof Error)) {
@@ -21,9 +22,11 @@ function safeErrorDetails(error: unknown) {
 async function start() {
   await connectDatabase();
   const server = createServer(createApp());
+  const stopArchiveScheduler = startDailyTransactionArchiveScheduler();
 
   server.once('error', (error: NodeJS.ErrnoException) => {
     logger.error(safeErrorDetails(error), 'SpendWise API failed to listen');
+    stopArchiveScheduler();
     void disconnectDatabase().finally(() => {
       process.exitCode = 1;
     });
@@ -35,6 +38,7 @@ async function start() {
 
   const shutdown = (signal: string) => {
     logger.info({ signal }, 'SpendWise API shutting down');
+    stopArchiveScheduler();
     server.close(() => {
       void disconnectDatabase().finally(() => process.exit(0));
     });

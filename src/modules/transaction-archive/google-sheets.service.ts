@@ -11,6 +11,8 @@ import { GoogleArchiveConnectionModel } from './archive.model.js';
 
 const OAUTH_SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
 const SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets';
+const ARCHIVE_HEADERS = ['Archive batch ID', 'Record type', 'Record ID', 'Payload SHA-256', 'JSON payload'];
+const LEGACY_SHEET_NAME = 'Transactions';
 
 type GoogleTokenResponse = {
   access_token: string;
@@ -188,7 +190,7 @@ export async function completeGoogleConnect(code: string, state: string) {
   }
   await sheetsRequest(token.access_token, `${SHEETS_API}/${spreadsheetId}/values/Transactions!A1:E1?valueInputOption=RAW`, {
     method: 'PUT',
-    body: JSON.stringify({ values: [['Archive batch ID', 'Record type', 'Record ID', 'Payload SHA-256', 'JSON payload']] }),
+    body: JSON.stringify({ values: [ARCHIVE_HEADERS] }),
   });
 
   await GoogleArchiveConnectionModel.findOneAndUpdate(
@@ -204,12 +206,41 @@ export async function completeGoogleConnect(code: string, state: string) {
   return userId;
 }
 
-export async function appendArchiveRows(userId: string, rows: string[][]) {
+function assertArchiveMonth(month: string) {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+    throw new ConflictError('Archive month must use YYYY-MM format.');
+  }
+}
+
+function a1Range(sheetName: string, cells: string) {
+  return `'${sheetName.replaceAll("'", "''")}'!${cells}`;
+}
+
+async function ensureMonthlySheet(accessToken: string, spreadsheetId: string, month: string) {
+  assertArchiveMonth(month);
+  const metadata = await sheetsRequest<{
+    sheets?: Array<{ properties?: { title?: string } }>;
+  }>(accessToken, `${SHEETS_API}/${spreadsheetId}?fields=sheets.properties.title`);
+  if (!metadata.sheets?.some((sheet) => sheet.properties?.title === month)) {
+    await sheetsRequest(accessToken, `${SHEETS_API}/${spreadsheetId}:batchUpdate`, {
+      method: 'POST',
+      body: JSON.stringify({ requests: [{ addSheet: { properties: { title: month } } }] }),
+    });
+  }
+  const range = encodeURIComponent(a1Range(month, 'A1:E1'));
+  await sheetsRequest(accessToken, `${SHEETS_API}/${spreadsheetId}/values/${range}?valueInputOption=RAW`, {
+    method: 'PUT',
+    body: JSON.stringify({ values: [ARCHIVE_HEADERS] }),
+  });
+}
+
+export async function appendArchiveRows(userId: string, month: string, rows: string[][]) {
   if (rows.some((row) => row.some((cell) => cell.length > 45_000))) {
     throw new ConflictError('An archive record exceeds Google Sheets cell limits; no source rows were deleted.');
   }
   const { accessToken, spreadsheetId } = await getAccessToken(userId);
-  const range = encodeURIComponent('Transactions!A:E');
+  await ensureMonthlySheet(accessToken, spreadsheetId, month);
+  const range = encodeURIComponent(a1Range(month, 'A:E'));
   await sheetsRequest(accessToken, `${SHEETS_API}/${spreadsheetId}/values/${range}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, {
     method: 'POST',
     body: JSON.stringify({ values: rows }),
@@ -217,9 +248,22 @@ export async function appendArchiveRows(userId: string, rows: string[][]) {
   return spreadsheetId;
 }
 
-export async function readArchiveRows(userId: string) {
+export async function readArchiveRows(userId: string, sheetNames: string[] = [LEGACY_SHEET_NAME]) {
+  const uniqueSheetNames = [...new Set(sheetNames)];
+  for (const sheetName of uniqueSheetNames) {
+    if (sheetName !== LEGACY_SHEET_NAME) assertArchiveMonth(sheetName);
+  }
+  if (!uniqueSheetNames.length) return [];
   const { accessToken, spreadsheetId } = await getAccessToken(userId);
-  const range = encodeURIComponent('Transactions!A:E');
-  const result = await sheetsRequest<{ values?: string[][] }>(accessToken, `${SHEETS_API}/${spreadsheetId}/values/${range}`);
-  return (result.values ?? []).slice(1);
+  const ranges = uniqueSheetNames.map((sheetName) => a1Range(sheetName, 'A:E'));
+  const valueRanges: string[][][] = [];
+  for (let index = 0; index < ranges.length; index += 50) {
+    const url = new URL(`${SHEETS_API}/${spreadsheetId}/values:batchGet`);
+    for (const range of ranges.slice(index, index + 50)) url.searchParams.append('ranges', range);
+    const result = await sheetsRequest<{
+      valueRanges?: Array<{ values?: string[][] }>;
+    }>(accessToken, url.toString());
+    valueRanges.push(...(result.valueRanges ?? []).map((valueRange) => valueRange.values ?? []));
+  }
+  return valueRanges.flatMap((values) => values.slice(1));
 }

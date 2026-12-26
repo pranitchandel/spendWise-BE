@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import mongoose, { type QueryFilter } from 'mongoose';
+import { env } from '../../config/env.js';
 import { ConflictError } from '../../shared/errors/AppError.js';
-import { endOfDayIST, formatDateIST, nowInIST, startOfDayIST, startOfMonthIST } from '../../shared/utils/date.js';
+import { endOfDayIST, endOfMonthIST, formatDateIST, nowInIST, startOfDayIST, startOfMonthIST } from '../../shared/utils/date.js';
 import { addPaise, toRupees } from '../../shared/utils/money.js';
+import { logger } from '../../shared/utils/logger.js';
 import { AccountModel } from '../accounts/account.model.js';
 import { CategoryModel } from '../categories/category.model.js';
 import { TransactionModel, type TransactionDocument } from '../transactions/transaction.model.js';
@@ -11,13 +13,23 @@ import { ActivityLogModel } from '../activity-logs/activity-log.model.js';
 import {
   TransactionArchiveAggregateModel,
   TransactionArchiveBatchModel,
+  TransactionArchiveLockModel,
+  type TransactionArchiveBatchDocument,
 } from './archive.model.js';
 import { appendArchiveRows, readArchiveRows } from './google-sheets.service.js';
 
 export const ARCHIVE_BATCH_LIMIT = 100;
+const ARCHIVE_LOCK_DURATION_MS = 30 * 60 * 1000;
+
+export function getArchiveCutoffDate(
+  hotMonths = env.TRANSACTION_ARCHIVE_HOT_MONTHS,
+  now = nowInIST(),
+) {
+  return now.startOf('month').subtract(hotMonths, 'month').toDate();
+}
 
 function cutoffDate() {
-  return nowInIST().startOf('month').subtract(6, 'month').toDate();
+  return getArchiveCutoffDate();
 }
 
 function eligibleFilter(userId: string, before: Date): QueryFilter<TransactionDocument> {
@@ -149,13 +161,35 @@ export async function getTransactionArchivePreview(userId: string) {
   };
 }
 
-export async function archiveEligibleTransactions(userId: string) {
+async function archiveOneBatch(userId: string) {
   const userObjectId = new mongoose.Types.ObjectId(userId);
-  const candidates = await TransactionModel.find(eligibleFilter(userId, cutoffDate()))
+  const cutoff = cutoffDate();
+  const filter = eligibleFilter(userId, cutoff);
+  const earliest = await TransactionModel.findOne(filter)
+    .sort({ transactionDate: 1, _id: 1 })
+    .select('transactionDate')
+    .lean();
+  if (!earliest) return { archived: 0, remaining: 0, batchId: null };
+
+  const month = formatDateIST(earliest.transactionDate, 'YYYY-MM');
+  const year = Number(month.slice(0, 4));
+  const monthNumber = Number(month.slice(5, 7));
+  const monthFilter: QueryFilter<TransactionDocument> = {
+    ...filter,
+    transactionDate: {
+      $gte: startOfMonthIST(year, monthNumber),
+      $lte: endOfMonthIST(year, monthNumber),
+      $lt: cutoff,
+    },
+  };
+  const candidates = await TransactionModel.find(monthFilter)
     .sort({ transactionDate: 1, _id: 1 })
     .limit(ARCHIVE_BATCH_LIMIT)
     .lean();
-  if (!candidates.length) return { archived: 0, remaining: 0, batchId: null };
+  if (!candidates.length) {
+    const remaining = await TransactionModel.countDocuments(filter);
+    return { archived: 0, remaining, batchId: null };
+  }
 
   const transactions = candidates.map((candidate) => normalizeDocument(candidate as unknown as Record<string, unknown>));
   const transactionPayloads = transactions.map(stableStringify);
@@ -181,12 +215,14 @@ export async function archiveEligibleTransactions(userId: string) {
   const batch = await TransactionArchiveBatchModel.create({
     userId: userObjectId,
     batchId,
+    month,
     spreadsheetId: 'pending',
     status: 'BACKING_UP',
     checksum,
     transactionCount: transactions.length,
     activityLogCount: activityEntries.length,
     recordCount: entries.length,
+    transactionIds: transactions.map((transaction) => String(transaction._id)),
     minDate: new Date(Math.min(...dates.map(Number))),
     maxDate: new Date(Math.max(...dates.map(Number))),
     summaries,
@@ -194,9 +230,9 @@ export async function archiveEligibleTransactions(userId: string) {
 
   try {
     const rows = entries.map((entry) => [batchId, entry.recordType, entry.recordId, entry.hash, entry.payload]);
-    const spreadsheetId = await appendArchiveRows(userId, rows);
+    const spreadsheetId = await appendArchiveRows(userId, month, rows);
     batch.spreadsheetId = spreadsheetId;
-    const backedUpRows = (await readArchiveRows(userId)).filter((row) => row[0] === batchId);
+    const backedUpRows = (await readArchiveRows(userId, [month])).filter((row) => row[0] === batchId);
     const backedUpEntries = backedUpRows.map((row) => ({ recordType: row[1] ?? '', recordId: row[2] ?? '', hash: row[3] ?? '' }));
     if (
       backedUpRows.length !== entries.length ||
@@ -274,9 +310,44 @@ export async function archiveEligibleTransactions(userId: string) {
     if (batch.status !== 'COMMITTED') {
       batch.status = 'FAILED';
       batch.error = error instanceof Error ? error.message.slice(0, 500) : 'Archive failed';
-      await batch.save().catch(() => undefined);
+      try {
+        await batch.save();
+      } catch (saveError) {
+        logger.error({ batchId, error: saveError }, 'Failed to record transaction archive failure');
+      }
     }
     throw error;
+  }
+}
+
+export async function archiveEligibleTransactions(userId: string) {
+  const userObjectId = new mongoose.Types.ObjectId(userId);
+  const ownerId = randomUUID();
+  const now = new Date();
+  try {
+    const lock = await TransactionArchiveLockModel.findOneAndUpdate(
+      { _id: userObjectId, lockedUntil: { $lte: now } },
+      { $set: { ownerId, lockedUntil: new Date(now.getTime() + ARCHIVE_LOCK_DURATION_MS) } },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true },
+    ).lean();
+    if (lock?.ownerId !== ownerId) {
+      throw new ConflictError('A transaction archive is already running for this account.');
+    }
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      'code' in error &&
+      error.code === 11000
+    ) {
+      throw new ConflictError('A transaction archive is already running for this account.');
+    }
+    throw error;
+  }
+
+  try {
+    return await archiveOneBatch(userId);
+  } finally {
+    await TransactionArchiveLockModel.deleteOne({ _id: userObjectId, ownerId });
   }
 }
 
@@ -304,13 +375,29 @@ export async function hasArchivedTransactions(
   }));
 }
 
-async function readCommittedArchiveRows(userId: string) {
-  const batches = await TransactionArchiveBatchModel.find({ userId, status: 'COMMITTED' })
-    .select('batchId checksum recordCount')
+async function readCommittedArchiveRows(
+  userId: string,
+  filters: { transactionId?: string; from?: string; to?: string } = {},
+) {
+  const batchFilter: QueryFilter<TransactionArchiveBatchDocument> = {
+    userId,
+    status: 'COMMITTED',
+  };
+  if (filters.transactionId) {
+    batchFilter.$or = [
+      { transactionIds: filters.transactionId },
+      { month: null },
+    ];
+  }
+  if (filters.from) batchFilter.maxDate = { $gte: startOfDayIST(filters.from) };
+  if (filters.to) batchFilter.minDate = { $lte: endOfDayIST(filters.to) };
+  const batches = await TransactionArchiveBatchModel.find(batchFilter)
+    .select('batchId month checksum recordCount')
     .lean();
   if (!batches.length) return [];
   const batchIds = new Set(batches.map((batch) => batch.batchId));
-  const rows = (await readArchiveRows(userId)).filter((row) => batchIds.has(row[0] ?? ''));
+  const sheetNames = [...new Set(batches.map((batch) => batch.month ?? 'Transactions'))];
+  const rows = (await readArchiveRows(userId, sheetNames)).filter((row) => batchIds.has(row[0] ?? ''));
   for (const batch of batches) {
     const batchRows = rows.filter((row) => row[0] === batch.batchId);
     const entries = batchRows.map((row) => ({
@@ -344,7 +431,7 @@ function archivedTransactionDto(transaction: Record<string, unknown>) {
 }
 
 export async function getArchivedTransactionById(userId: string, transactionId: string) {
-  const rows = await readCommittedArchiveRows(userId);
+  const rows = await readCommittedArchiveRows(userId, { transactionId });
   const row = rows.find((candidate) => candidate[1] === 'TRANSACTION' && candidate[2] === transactionId);
   if (!row?.[4]) return null;
   return archivedTransactionDto(JSON.parse(row[4]) as Record<string, unknown>);
@@ -354,7 +441,7 @@ export async function listArchivedTransactionDtos(
   userId: string,
   filters: { type?: string; accountId?: string; categoryId?: string; search?: string; from?: string; to?: string; tags?: string },
 ) {
-  const rows = await readCommittedArchiveRows(userId);
+  const rows = await readCommittedArchiveRows(userId, { from: filters.from, to: filters.to });
   const search = filters.search?.toLocaleLowerCase();
   return rows.flatMap((row) => {
     if (row[1] !== 'TRANSACTION' || !row[4]) return [];
@@ -395,7 +482,7 @@ export async function listArchivedActivityLogDtos(
 ) {
   const hasArchivedLogs = await TransactionArchiveBatchModel.exists({ userId, status: 'COMMITTED', activityLogCount: { $gt: 0 } });
   if (!hasArchivedLogs) return [];
-  const rows = await readCommittedArchiveRows(userId);
+  const rows = await readCommittedArchiveRows(userId, { transactionId: filters.transactionId });
   const from = filters.from ? startOfDayIST(filters.from) : null;
   const to = filters.to ? endOfDayIST(filters.to) : null;
   return rows.flatMap((row) => {
